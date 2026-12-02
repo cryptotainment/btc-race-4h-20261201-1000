@@ -66,10 +66,24 @@ function updateEma(close: bigint): number {
   return ema;
 }
 
+// Quantity of the oldest slice to sell at `close`: enough units that the
+// fill is worth ~SELL_TARGET, rounded up one unit so the value stays above
+// the $100 minimum notional after fees and slippage. When the target
+// quantity covers everything held, sell the whole position instead —
+// selling the entire available quantity is exempt from the minimum.
+function sellQtyForSlice(close: bigint, heldQty: bigint): { qty: bigint; sellAll: boolean } {
+  const qTarget = (SELL_TARGET * 10n ** QTY_DENOMINATOR_EXPONENT) / close + 1n;
+  if (qTarget >= heldQty) return { qty: heldQty, sellAll: true };
+  return { qty: qTarget, sellAll: false };
+}
+
 await runBars({
   onBatch(state, batch): OrderInput[] {
     const close = state.close(SYMBOL);
     if (close === null) return [];
+    // A zero or negative close can never price a trade (BigInt division by
+    // zero throws); skip the batch instead of crashing mid-run.
+    if (close <= 0n) return [];
     const e = updateEma(close);
     // Orders placed on warm-up batches are rejected, never retried.
     if (state.warmingUp) return [];
@@ -79,14 +93,13 @@ await runBars({
 
     // Sell the oldest slice once it has aged HOLD_BARS.
     if (buyBars.length > 0 && seq - buyBars[0] >= HOLD_BARS && qty > 0n) {
-      const qTarget = (SELL_TARGET * 10n ** QTY_DENOMINATOR_EXPONENT) / close + 1n;
-      if (qTarget >= qty) {
-        // Selling everything we hold bypasses the minimum-notional check.
+      const { qty: sellQty, sellAll } = sellQtyForSlice(close, qty);
+      if (sellAll) {
         buyBars = [];
-        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      } else {
+        buyBars.shift();
       }
-      buyBars.shift();
-      return [{ side: 'sell', symbol: SYMBOL, qty: qTarget, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
 
     // Buy the next $100 slice on schedule, if a slot is free and we can pay.
